@@ -1,0 +1,19 @@
+nildata 1
+object
+  schema is "djinn.project.v1"
+  name is "nilf-test"
+  version is "v1-rc.1"
+  build is an object
+    driver is "cmake-unit"
+    target is "niltest"
+    packageFiles is an array
+      item is "CMakeLists.txt"
+      item is "SECURITY.md"
+      item is "contributors.md"
+      item is "docs"
+      item is "main.cpp"
+      item is "notebook"
+      item is "readme.md"
+    end array
+  end object
+end object
