@@ -35,6 +35,13 @@ Limit tokens to 256 bytes. Reject unknown IDs, changed domains, invalid
 numbers, out-of-range values and conflicting controls. Use the supplied
 values directly without generating or reducing them again.
 
+After ordinary cases, default `NIL_CRASH_REPORT` to zero for generated
+processes when neither crash setting was supplied. A reduced assertion
+otherwise leaves one file per failed VM attempt in the project directory.
+Keep stderr in the result and honor explicit `NIL_CRASH_DIR` and
+`NIL_CRASH_REPORT` settings. Check the default and opt-in paths in
+`niltest.properties`.
+
 ## Tradeoffs
 
 A fresh process per tuple costs startup time. Coordinate reduction is

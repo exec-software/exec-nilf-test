@@ -8,6 +8,7 @@
 #include "../common/tool_discovery.hpp"
 #include "nil_version.hpp"
 #include "property.hpp"
+#include "../common/windows_environment.hpp"
 
 #include <map>
 
@@ -287,6 +288,21 @@ json case_result(const json &metadata, const std::string &route,
   item.object["stdout"] = json::str(clean_text(result.output)); item.object["stderr"] = json::str(clean_text(result.error));
   return item;
 }
+// A failed assertion is an expected outcome during reduction. Do not leave
+// a crash report in the caller's working directory for every attempted input.
+// Only generated children remain to be started in this single-use CLI.
+void configure_generated_diagnostics() {
+#ifdef _WIN32
+  if (nil::detail::windows_environment_get("NIL_CRASH_REPORT") ||
+      nil::detail::windows_environment_get("NIL_CRASH_DIR")) return;
+  const bool configured = nil::detail::windows_environment_set("NIL_CRASH_REPORT", "0");
+#else
+  if (std::getenv("NIL_CRASH_REPORT") || std::getenv("NIL_CRASH_DIR")) return;
+  const bool configured = ::setenv("NIL_CRASH_REPORT", "0", 0) == 0;
+#endif
+  if (!configured) throw std::runtime_error("could not configure generated test crash reporting");
+}
+
 json property_details(const property::outcome &out) {
   auto values = [](const property::inputs &inputs) {
     auto list = json::list();
@@ -405,6 +421,7 @@ int execute(const options &opts, const fs::path &self, json &report) {
     run_options.total_output_limit -= results[index].output.size() + results[index].error.size();
     report.object["tests"].array.push_back(case_result(cases[index].first, cases[index].second, results[index]));
   }
+  if (!properties.empty()) configure_generated_diagnostics();
   std::size_t retries = property::max_run_retries;
   for (const auto &test : selected) {
     const auto id = text(test, "id");
