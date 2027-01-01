@@ -1,18 +1,26 @@
 # NIL Test
 
-Discover and run tests in Ny and Matrix projects.
+Discover and run tests in Ny, Matrix and Hivemind projects. Use
+[generated inputs](docs/tools/testing.md#generate-and-replay-inputs)
+to compare VM and native results and replay a failing case.
+
+```sh
+niltest run addition.ny --target all --trials 32 --seed 17
+niltest run addition.ny --replay "$token"
+```
 
 The runner shares process handling and manifest parsing with the build tools. Qualify it against the framework test projects.
 
 ## Component references
 
+- [NIL-0297. Reduce and replay generated inputs](docs/design/NIL-0297-property-replay.md)
 - [Engineering notes](notebook/README.md)
 - [NIL-0024: Tests alongside source](docs/design/NIL-0024-colocated-testing.md)
-- [Testing Ny and Matrix programs](docs/tools/testing.md)
+- [Testing Ny, Matrix and Hivemind programs](docs/tools/testing.md)
 
 ## Source package
 
-[NIL Framework](https://github.com/exec-software/exec-nil-framework) mounts this
+[NIL Framework](https://github.com/exec-software/exec-nilf) mounts this
 unit at `niltest`. The [Execute project](djinn.nilf-test.nildata) and
 [version](version) identify the source archive independently of SDK releases.
 

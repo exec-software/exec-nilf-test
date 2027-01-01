@@ -7,6 +7,9 @@
 #include "../common/native_executable_path.hpp"
 #include "../common/tool_discovery.hpp"
 #include "nil_version.hpp"
+#include "property.hpp"
+
+#include <map>
 
 #include <cctype>
 #include <cmath>
@@ -20,7 +23,9 @@
 namespace fs = std::filesystem;
 using nil::detail::json;
 namespace {
+namespace property = niltest::property;
 struct options {
+  property::settings generated;
   nil::detail::compiler_feature_options features;
   std::string command, target = "vm", format = "human", filter;
   std::optional<std::string> compiler, interpreter;
@@ -55,6 +60,11 @@ void usage() {
       "  --no-stdlib                 Disable implicit standard-library lookup\n"
       "  --filter TEXT               Match a substring of test id, name, or suite\n"
       "  --test-id ID                Select an exact test id (repeatable)\n"
+      "  --trials N                  Inputs per generated test, 1..256 (default 16)\n"
+      "  --seed N                    Generator seed, 0..4294967295 (default 0)\n"
+      "  --no-shrink                 Keep the original counterexample\n"
+      "  --replay TOKEN              Re-run a recorded input, routes and clock\n"
+      "  --clock-ms N                Fix test wall time (Unix milliseconds)\n"
       "  --jobs N                    Concurrent cases, 1..64\n"
       "  --timeout SECONDS           Per-case deadline, 0.001..3600 (default 30)\n"
       "  --format human|json|nildata  Complete discovery/result document\n"
@@ -81,13 +91,25 @@ options parse(int argc, char **argv) {
     const bool repeat = key == "--sdk-path" || key == "-I" || key == "--test-id";
     if (!repeat && !seen.insert(key).second) throw std::runtime_error("duplicate option: " + key);
     if (key == "--no-stdlib") { result.no_stdlib = true; continue; }
-    if (key != "--target" && key != "--compiler" && key != "--interpreter" &&
+    if (key == "--no-shrink") { result.generated.shrink = false; continue; }
+    if (key != "--seed" && key != "--trials" && key != "--replay" && key != "--clock-ms" &&
+        key != "--target" && key != "--compiler" && key != "--interpreter" &&
         key != "--sdk-path" && key != "-I" && key != "--filter" && key != "--test-id" &&
         key != "--jobs" && key != "--timeout" && key != "--format")
       throw std::runtime_error("unknown option: " + key);
     if (++i == argc || !*argv[i]) throw std::runtime_error("missing value for " + key);
     const std::string value = argv[i];
-    if (key == "--compiler") result.compiler = value;
+    if (key == "--seed") result.generated.seed = static_cast<std::uint32_t>(
+        property::decimal(value, UINT32_MAX, "seed"));
+    else if (key == "--trials") {
+      result.generated.trials = static_cast<std::uint32_t>(
+          property::decimal(value, property::max_trials, "trials"));
+      if (!result.generated.trials) throw std::runtime_error("trials must be positive");
+    } else if (key == "--clock-ms") {
+      property::decimal(value, INT64_MAX, "clock milliseconds");
+      result.generated.clock = value;
+    } else if (key == "--replay") result.generated.replay = property::example::parse(value);
+    else if (key == "--compiler") result.compiler = value;
     else if (key == "--interpreter") result.interpreter = value;
     else if (key == "--sdk-path") result.sdk_paths.push_back(value);
     else if (key == "-I") result.includes.push_back(value);
@@ -111,6 +133,18 @@ options parse(int argc, char **argv) {
         throw std::runtime_error("timeout must be from 0.001 to 3600 seconds");
       result.timeout = std::chrono::milliseconds(static_cast<std::int64_t>(std::ceil(seconds * 1000)));
     }
+  }
+  auto &config = result.generated;
+  config.requested = seen.count("--trials") || seen.count("--seed") || seen.count("--no-shrink");
+  if (result.command != "run" && (config.requested || config.replay))
+    throw std::runtime_error("generated test controls require run");
+  if (config.replay) {
+    if (config.requested || !result.ids.empty() || seen.count("--filter") ||
+        seen.count("--clock-ms") || seen.count("--target"))
+      throw std::runtime_error("--replay supplies the test, inputs, target and clock");
+    result.ids.push_back(config.replay->id);
+    result.target = config.replay->target;
+    config.clock = config.replay->clock;
   }
   if (result.sources.empty()) throw std::runtime_error("at least one Ny, Matrix or Hivemind source is required");
   for (auto &source : result.sources) {
@@ -178,6 +212,7 @@ void validate_test_line(const json &value) {
 std::vector<std::string> compiler_arguments(const options &opts, const fs::path &compiler) {
   std::vector<std::string> result{compiler.string(), "--quiet"};
   opts.features.append_to(result);
+  if (!opts.generated.clock.empty()) result.insert(result.end(), {"--test-clock-ms", opts.generated.clock});
   if (opts.no_stdlib) result.push_back("--no-stdlib");
   for (const auto &path : opts.sdk_paths) { result.push_back("--sdk-path"); result.push_back(fs::absolute(path).string()); }
   for (const auto &path : opts.includes) { result.push_back("-I"); result.push_back(fs::absolute(path).string()); }
@@ -192,6 +227,13 @@ void emit(const json &report, const std::string &format, bool list) {
       std::cout << text(test, "status") << " [" << text(test, "route") << "] " << text(test, "name")
                 << " (" << test.at("durationMs").text << " ms)\n";
       if (text(test, "status") != "passed") std::cout << text(test, "message") << '\n';
+      if (test.object.count("property")) {
+        const auto &details = test.at("property");
+        std::cout << "  trials run: " << details.at("trialsRun").text << '\n';
+        if (text(test, "status") != "passed")
+          std::cout << "  inputs: " << nil::detail::dump(details.at("inputs"))
+                    << "\n  --replay " << text(details, "replay") << '\n';
+      }
       std::cout << text(test, "stdout");
       std::cerr << text(test, "stderr");
     }
@@ -240,14 +282,35 @@ json case_result(const json &metadata, const std::string &route,
   item.object["route"] = json::str(route); item.object["status"] = json::str(state);
   item.object["message"] = json::str(message); item.object["exitCode"] = number(result.status);
   item.object["signal"] = number(result.signal); item.object["timedOut"] = json::flag(result.timed_out);
-  item.object["cancelled"] = json::flag(result.cancelled || !result.started);
+  item.object["cancelled"] = json::flag(result.cancelled || (!result.started && build_error.empty()));
   item.object["durationMs"] = number(result.duration_ms);
   item.object["stdout"] = json::str(clean_text(result.output)); item.object["stderr"] = json::str(clean_text(result.error));
   return item;
 }
+json property_details(const property::outcome &out) {
+  auto values = [](const property::inputs &inputs) {
+    auto list = json::list();
+    for (auto value : inputs) list.array.push_back(number(value));
+    return list;
+  };
+  auto details = json::map();
+  details.object["schema"] = json::str("nil.property.v1");
+  details.object["runnerVersion"] = json::str(NIL_VERSION);
+  details.object["seed"] = number(out.sample.seed);
+  details.object["trial"] = number(out.sample.trial);
+  details.object["trialsRun"] = number(out.trials);
+  details.object["inputs"] = values(out.sample.values);
+  details.object["original"] = values(out.original);
+  details.object["shrinkAttempts"] = number(out.attempts);
+  details.object["reduction"] = json::str(out.reduction);
+  details.object["replay"] = json::str(out.sample.token());
+  return details;
+}
+
 int execute(const options &opts, const fs::path &self, json &report) {
   nilbuild::cancellation_scope cancellation;
   const auto compiler = tool("nilcompiler", opts.compiler, self);
+  if (!opts.generated.clock.empty()) report.object["clockMs"] = json::str(opts.generated.clock);
   auto discovery = compiler_arguments(opts, compiler);
   discovery.push_back("--test-list"); discovery.insert(discovery.end(), opts.sources.begin(), opts.sources.end());
   nilbuild::process_options compile_options;
@@ -263,6 +326,7 @@ int execute(const options &opts, const fs::path &self, json &report) {
     throw std::runtime_error("compiler returned an invalid nil.tests.v1 document");
   std::set<std::string> all_ids, selected_ids(opts.ids.begin(), opts.ids.end());
   std::vector<json> selected;
+  std::size_t draws = 0;
   for (const auto &item : manifest.at("tests").array) {
     if (all_ids.size() >= 10000) throw std::runtime_error("test discovery exceeds 10000 cases");
     const auto id = metadata_text(item, "id", true);
@@ -273,17 +337,27 @@ int execute(const options &opts, const fs::path &self, json &report) {
       throw std::runtime_error("compiler returned a relative test source path");
     (void)metadata_text(item, "kind"); (void)metadata_text(item, "function", true);
     validate_test_line(item.at("line"));
+    const auto limits = property::bounds(item);
     if (!selected_ids.empty() && !selected_ids.count(id)) continue;
     if (!opts.filter.empty() && id.find(opts.filter) == std::string::npos && name.find(opts.filter) == std::string::npos && suite.find(opts.filter) == std::string::npos) continue;
+    if (opts.generated.replay && limits != opts.generated.replay->limits)
+      throw std::runtime_error("replay bounds differ from the current test");
+    if (!limits.empty()) draws += opts.generated.replay ? 1 : opts.generated.trials;
     selected.push_back(item);
   }
   for (const auto &id : selected_ids) if (!all_ids.count(id)) throw std::runtime_error("unknown test id: " + id);
   if (opts.command == "list") { report.object["tests"].array = std::move(selected); return 0; }
   if (selected.empty()) throw std::runtime_error("no tests matched the selection");
+  if (opts.generated.requested && !draws)
+    throw std::runtime_error("no generated tests matched the selection");
+  if (draws > property::max_draws)
+    throw std::runtime_error("over 10000 generated inputs requested, reduce --trials or select fewer tests");
   const auto interpreter = opts.target != "native" ? tool("nilinterpreter", opts.interpreter, self) : fs::path{};
   temporary_directory artifacts;
   std::vector<nilbuild::process_command> commands;
   std::vector<std::pair<json, std::string>> cases;
+  std::map<std::string, std::vector<nilbuild::process_command>> properties;
+  std::vector<std::string> routes;
   for (const std::string route : {"vm", "native"}) {
     if (opts.target != "all" && opts.target != route) continue;
     auto compile = compiler_arguments(opts, compiler);
@@ -306,12 +380,19 @@ int execute(const options &opts, const fs::path &self, json &report) {
       for (const auto &test : selected) report.object["tests"].array.push_back(case_result(test, route, built, error));
       continue;
     }
+    routes.push_back(route);
     for (const auto &test : selected) {
       const auto id = text(test, "id");
       std::vector<std::string> command = route == "vm" ?
           std::vector<std::string>{interpreter.string(), "--no-ai", artifact.string(), "--", id} :
           std::vector<std::string>{artifact.string(), id};
-      commands.push_back({std::move(command), fs::current_path()}); cases.emplace_back(test, route);
+      if (text(test, "kind") == "property") {
+        if (route == "vm") command.insert(command.begin() + 1, "--strict-bounds");
+        properties[id].push_back({std::move(command), fs::current_path()});
+      } else {
+        commands.push_back({std::move(command), fs::current_path()});
+        cases.emplace_back(test, route);
+      }
     }
   }
   nilbuild::process_options run_options;
@@ -320,8 +401,33 @@ int execute(const options &opts, const fs::path &self, json &report) {
   run_options.success_exit = 77; run_options.time_limit = opts.timeout;
   run_options.total_output_limit = 64 * 1024 * 1024;
   const auto results = nilbuild::execute_many(commands, opts.jobs, run_options);
-  for (std::size_t index = 0; index < results.size(); ++index)
+  for (std::size_t index = 0; index < results.size(); ++index) {
+    run_options.total_output_limit -= results[index].output.size() + results[index].error.size();
     report.object["tests"].array.push_back(case_result(cases[index].first, cases[index].second, results[index]));
+  }
+  std::size_t retries = property::max_run_retries;
+  for (const auto &test : selected) {
+    const auto id = text(test, "id");
+    if (!properties.count(id)) continue;
+    if (opts.target == "all" && routes.size() != 2) {
+      for (const auto &route : routes)
+        report.object["tests"].array.push_back(case_result(test, route, {}, "other route failed to compile"));
+      continue;
+    }
+    const auto out = property::run(id, opts.target, property::bounds(test), opts.generated,
+                                   properties.at(id), opts.jobs, run_options, retries);
+    const auto details = property_details(out);
+    for (std::size_t i = 0; i < routes.size(); ++i) {
+      auto item = case_result(test, routes[i], out.observed[i]);
+      item.object["durationMs"] = number(out.elapsed[i]);
+      item.object["property"] = details;
+      if (property::mismatch(out.observed)) {
+        item.object["status"] = json::str("failed");
+        item.object["message"] = json::str("VM and native test output differ");
+      }
+      report.object["tests"].array.push_back(std::move(item));
+    }
+  }
   summarize(report);
   if (nilbuild::pending_signal) return 128 + nilbuild::pending_signal;
   if (report.at("summary").at("errors").text != "0") return 2;

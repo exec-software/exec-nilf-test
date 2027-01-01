@@ -12,6 +12,7 @@ object
       item is "contributors.md"
       item is "docs"
       item is "main.cpp"
+      item is "property.hpp"
       item is "notebook"
       item is "readme.md"
       item is "tests"
