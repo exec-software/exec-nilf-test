@@ -34,6 +34,7 @@ struct options {
   std::size_t jobs = std::min(4u, std::max(1u, std::thread::hardware_concurrency()));
   std::chrono::milliseconds timeout{30000};
   bool no_stdlib = false;
+  bool services = false;
 };
 json number(std::int64_t value) {
   json result; result.type = json::kind::number; result.text = std::to_string(value); return result;
@@ -64,8 +65,10 @@ void usage() {
       "  --trials N                  Inputs per generated test, 1..256 (default 16)\n"
       "  --seed N                    Generator seed, 0..4294967295 (default 0)\n"
       "  --no-shrink                 Keep the original counterexample\n"
-      "  --replay TOKEN              Re-run a recorded input, routes and clock\n"
+      "  --replay TOKEN              Re-run a recorded input, routes, clock and providers\n"
       "  --clock-ms N                Fix test wall time (Unix milliseconds)\n"
+      "  --provider NAME             Select a test provider (up to eight, repeatable)\n"
+      "  --services                  Report services and unknown calls for each test\n"
       "  --jobs N                    Concurrent cases, 1..64\n"
       "  --timeout SECONDS           Per-case deadline, 0.001..3600 (default 30)\n"
       "  --format human|json|nildata  Complete discovery/result document\n"
@@ -89,12 +92,13 @@ options parse(int argc, char **argv) {
     if (key.empty() || key.front() != '-') { result.sources.push_back(key); continue; }
     if (result.features.parse(key)) continue;
     if (key == "-j") key = "--jobs";
-    const bool repeat = key == "--sdk-path" || key == "-I" || key == "--test-id";
+    const bool repeat = key == "--sdk-path" || key == "-I" || key == "--test-id" || key == "--provider";
     if (!repeat && !seen.insert(key).second) throw std::runtime_error("duplicate option: " + key);
     if (key == "--no-stdlib") { result.no_stdlib = true; continue; }
+    if (key == "--services") { result.services = true; continue; }
     if (key == "--no-shrink") { result.generated.shrink = false; continue; }
     if (key != "--seed" && key != "--trials" && key != "--replay" && key != "--clock-ms" &&
-        key != "--target" && key != "--compiler" && key != "--interpreter" &&
+        key != "--target" && key != "--compiler" && key != "--interpreter" && key != "--provider" &&
         key != "--sdk-path" && key != "-I" && key != "--filter" && key != "--test-id" &&
         key != "--jobs" && key != "--timeout" && key != "--format")
       throw std::runtime_error("unknown option: " + key);
@@ -110,6 +114,7 @@ options parse(int argc, char **argv) {
       property::decimal(value, INT64_MAX, "clock milliseconds");
       result.generated.clock = value;
     } else if (key == "--replay") result.generated.replay = property::example::parse(value);
+    else if (key == "--provider") property::select_provider(result.generated.providers, value);
     else if (key == "--compiler") result.compiler = value;
     else if (key == "--interpreter") result.interpreter = value;
     else if (key == "--sdk-path") result.sdk_paths.push_back(value);
@@ -141,11 +146,12 @@ options parse(int argc, char **argv) {
     throw std::runtime_error("generated test controls require run");
   if (config.replay) {
     if (config.requested || !result.ids.empty() || seen.count("--filter") ||
-        seen.count("--clock-ms") || seen.count("--target"))
-      throw std::runtime_error("--replay supplies the test, inputs, target and clock");
+        seen.count("--clock-ms") || seen.count("--target") || !config.providers.empty())
+      throw std::runtime_error("--replay supplies the test, inputs, target, clock and providers");
     result.ids.push_back(config.replay->id);
     result.target = config.replay->target;
     config.clock = config.replay->clock;
+    config.providers = config.replay->providers;
   }
   if (result.sources.empty()) throw std::runtime_error("at least one Ny, Matrix or Hivemind source is required");
   for (auto &source : result.sources) {
@@ -210,10 +216,55 @@ void validate_test_line(const json &value) {
     throw std::runtime_error("compiler returned an invalid test line; expected a nonnegative safe integer");
   }
 }
+void validate_services(const json &report) {
+  const auto &complete = report.at("complete");
+  const auto &services = report.at("services");
+  const auto &unknown = report.at("unknownCalls");
+  if (complete.type != json::kind::boolean || services.type != json::kind::array ||
+      unknown.type != json::kind::array || complete.boolean != unknown.array.empty())
+    throw std::runtime_error("invalid compiler service report");
+  const auto check_path = [](const json &row) {
+    const auto &path = row.at("path");
+    if (path.type != json::kind::array || path.array.empty())
+      throw std::runtime_error("expected a nonempty service call path");
+    for (const auto &step : path.array)
+      if (step.type != json::kind::string || step.text.empty() || step.text.find('\0') != std::string::npos)
+        throw std::runtime_error("invalid service call path");
+  };
+  for (const auto &service : services.array) {
+    metadata_text(service, "name", true);
+    metadata_text(service, "provider", true);
+    check_path(service);
+  }
+  for (const auto &call : unknown.array) {
+    metadata_text(call, "reason", true);
+    check_path(call);
+  }
+}
+void emit_services(const json &report) {
+  const auto print_path = [](const json &row) {
+    const auto &path = row.at("path").array;
+    for (std::size_t i = 0; i < path.size(); ++i)
+      std::cout << (i == 0 ? " via " : " -> ") << path[i].text;
+    std::cout << '\n';
+  };
+  if (!report.at("complete").boolean) std::cout << "  service report incomplete\n";
+  else if (report.at("services").array.empty()) std::cout << "  no declared services reached\n";
+  for (const auto &service : report.at("services").array) {
+    std::cout << "  service " << text(service, "name") << " [" << text(service, "provider") << "]";
+    print_path(service);
+  }
+  for (const auto &call : report.at("unknownCalls").array) {
+    std::cout << "  unknown call (" << text(call, "reason") << ")";
+    print_path(call);
+  }
+}
 std::vector<std::string> compiler_arguments(const options &opts, const fs::path &compiler) {
   std::vector<std::string> result{compiler.string(), "--quiet"};
   opts.features.append_to(result);
   if (!opts.generated.clock.empty()) result.insert(result.end(), {"--test-clock-ms", opts.generated.clock});
+  for (const auto &name : opts.generated.providers)
+    result.insert(result.end(), {"--test-provider", name});
   if (opts.no_stdlib) result.push_back("--no-stdlib");
   for (const auto &path : opts.sdk_paths) { result.push_back("--sdk-path"); result.push_back(fs::absolute(path).string()); }
   for (const auto &path : opts.includes) { result.push_back("-I"); result.push_back(fs::absolute(path).string()); }
@@ -238,6 +289,7 @@ void emit(const json &report, const std::string &format, bool list) {
       std::cout << text(test, "stdout");
       std::cerr << text(test, "stderr");
     }
+    if (test.object.count("serviceReport")) emit_services(test.at("serviceReport"));
   }
   for (const auto &error : report.at("errors").array) std::cerr << "niltest: " << error.text << '\n';
   if (!list) std::cout << report.at("summary").at("passed").text << " passed, "
@@ -327,7 +379,13 @@ int execute(const options &opts, const fs::path &self, json &report) {
   nilbuild::cancellation_scope cancellation;
   const auto compiler = tool("nilcompiler", opts.compiler, self);
   if (!opts.generated.clock.empty()) report.object["clockMs"] = json::str(opts.generated.clock);
+  if (!opts.generated.providers.empty()) {
+    auto providers = json::list();
+    for (const auto &name : opts.generated.providers) providers.array.push_back(json::str(name));
+    report.object["providers"] = std::move(providers);
+  }
   auto discovery = compiler_arguments(opts, compiler);
+  if (opts.services) discovery.push_back("--services");
   discovery.push_back("--test-list"); discovery.insert(discovery.end(), opts.sources.begin(), opts.sources.end());
   nilbuild::process_options compile_options;
   compile_options.close_stdin = true; compile_options.report_limits = true;
@@ -353,6 +411,7 @@ int execute(const options &opts, const fs::path &self, json &report) {
       throw std::runtime_error("compiler returned a relative test source path");
     (void)metadata_text(item, "kind"); (void)metadata_text(item, "function", true);
     validate_test_line(item.at("line"));
+    if (opts.services || item.object.count("serviceReport")) validate_services(item.at("serviceReport"));
     const auto limits = property::bounds(item);
     if (!selected_ids.empty() && !selected_ids.count(id)) continue;
     if (!opts.filter.empty() && id.find(opts.filter) == std::string::npos && name.find(opts.filter) == std::string::npos && suite.find(opts.filter) == std::string::npos) continue;

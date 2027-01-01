@@ -21,4 +21,10 @@ if(BUILD_TESTING AND TARGET nilbuild AND TARGET nilcompiler AND TARGET nilinterp
             --compiler $<TARGET_FILE:nilcompiler>
             --interpreter $<TARGET_FILE:nilinterpreter>)
     set_tests_properties(niltest.hivemind-project PROPERTIES LABELS "hive;project;testing;routes" TIMEOUT 300)
+    if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+        add_test(NAME niltest.provider-controls
+            COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/tests/provider_controls.py"
+                --tester $<TARGET_FILE:niltest>)
+        set_tests_properties(niltest.provider-controls PROPERTIES LABELS "tools;testing;linux" TIMEOUT 60)
+    endif()
 endif()

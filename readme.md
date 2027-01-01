@@ -3,6 +3,8 @@
 Discover and run tests in Ny, Matrix and Hivemind projects. Use
 [generated inputs](docs/tools/testing.md#generate-and-replay-inputs)
 to compare VM and native results and replay a failing case.
+Use [test providers](docs/tools/testing.md#select-test-providers-and-trace-services)
+to replace named services and see which tests reach them.
 
 ```sh
 niltest run addition.ny --target all --trials 32 --seed 17
@@ -13,6 +15,7 @@ The runner shares process handling and manifest parsing with the build tools. Qu
 
 ## Component references
 
+- [NIL-0304. Record and replay test providers](docs/design/NIL-0304-provider-replay.md)
 - [NIL-0297. Reduce and replay generated inputs](docs/design/NIL-0297-property-replay.md)
 - [Engineering notes](notebook/README.md)
 - [NIL-0024: Tests alongside source](docs/design/NIL-0024-colocated-testing.md)

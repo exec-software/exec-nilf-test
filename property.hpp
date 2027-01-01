@@ -10,6 +10,7 @@
 #include <cstdint>
 #include <optional>
 #include <random>
+#include <set>
 #include <string_view>
 
 namespace niltest::property {
@@ -34,6 +35,24 @@ inline std::uint64_t decimal(std::string_view text, std::uint64_t maximum, const
 inline bool valid_id(const std::string &id) {
   return id.size() >= 9 && id.size() <= 24 && id.rfind("niltest-", 0) == 0 &&
          id.find_first_not_of("0123456789abcdef", 8) == std::string::npos;
+}
+
+using provider_set = std::set<std::string>;
+constexpr std::size_t max_providers = 8, max_provider_bytes = 63;
+inline void select_provider(provider_set &providers, const std::string &name) {
+  if (name == "time.now") throw std::runtime_error("time.now requires --clock-ms");
+  if (name.empty() || name.size() > max_provider_bytes)
+    throw std::runtime_error("expected a provider name of 1..63 bytes");
+  bool first = true;
+  for (char ch : name) {
+    const bool lower = ch >= 'a' && ch <= 'z';
+    const bool suffix = ch == '.' || ch == '_' || (ch >= '0' && ch <= '9');
+    if (!lower && (first || !suffix)) throw std::runtime_error("invalid provider name");
+    first = ch == '.';
+  }
+  if (first) throw std::runtime_error("invalid provider name");
+  if (providers.size() >= max_providers) throw std::runtime_error("at most eight providers can be selected");
+  if (!providers.insert(name).second) throw std::runtime_error("duplicate provider: " + name);
 }
 
 inline inputs bounds(const json &test) {
@@ -76,26 +95,47 @@ inline std::vector<std::string> split(const std::string &text, char delimiter) {
   }
 }
 
-// A token carries data only. It never supplies a path, command or compiler option.
+// Tokens supply data only. The colon separates provider IDs (which may
+// contain periods) from the original dot-delimited replay fields.
 struct example {
   std::string id, target, clock;
   std::uint32_t seed = 0, trial = 0;
   inputs limits, values;
+  provider_set providers;
 
   std::string token() const {
-    return "np1." + id + "." + target + "." + (clock.empty() ? "live" : clock) +
-           "." + std::to_string(seed) + "." + std::to_string(trial) +
-           "." + join(limits) + "." + join(values);
+    std::string result = (providers.empty() ? "np1." : "np2.") + id + "." + target +
+        "." + (clock.empty() ? "live" : clock) + "." + std::to_string(seed) + "." +
+        std::to_string(trial) + "." + join(limits) + "." + join(values);
+    char separator = ':';
+    for (const auto &name : providers) {
+      result += separator;
+      result += name;
+      separator = ',';
+    }
+    return result;
   }
 
   static example parse(const std::string &token) {
-    if (token.size() > 256) throw std::runtime_error("replay token is too long");
-    const auto fields = split(token, '.');
-    if (fields.size() != 8 || fields[0] != "np1" ||
+    constexpr std::size_t base_limit = 256;
+    if (token.size() > base_limit + max_providers * (max_provider_bytes + 1))
+      throw std::runtime_error("replay token is too long");
+    const auto separator = token.find(':');
+    const auto base = token.substr(0, separator);
+    if (base.size() > base_limit) throw std::runtime_error("replay token is too long");
+    const auto fields = split(base, '.');
+    if (fields.size() != 8 || fields[0] != (separator == std::string::npos ? "np1" : "np2") ||
         !valid_id(fields[1]) ||
         (fields[2] != "vm" && fields[2] != "native" && fields[2] != "all"))
-      throw std::runtime_error("invalid np1 replay token");
+      throw std::runtime_error("invalid replay token");
     example replay;
+    if (separator != std::string::npos) {
+      for (const auto &name : split(token.substr(separator + 1), ',')) {
+        if (!replay.providers.empty() && name <= *replay.providers.rbegin())
+          throw std::runtime_error("replay providers must be unique and sorted");
+        select_provider(replay.providers, name);
+      }
+    }
     replay.id = fields[1];
     replay.target = fields[2];
     if (fields[3] != "live") {
@@ -120,6 +160,7 @@ struct example {
 struct settings {
   std::uint32_t seed = 0, trials = 16;
   std::string clock;
+  provider_set providers;
   std::optional<example> replay;
   bool shrink = true, requested = false;
 };
@@ -194,7 +235,7 @@ inline outcome run(const std::string &id, const std::string &target, const input
                    const settings &config, const std::vector<nilbuild::process_command> &commands,
                    std::size_t jobs, nilbuild::process_options &options, std::size_t &retries) {
   outcome out;
-  out.sample = example{id, target, config.clock, config.seed, 0, limits, {}};
+  out.sample = example{id, target, config.clock, config.seed, 0, limits, {}, config.providers};
   out.elapsed.resize(commands.size());
   auto execute = [&](const inputs &values, std::chrono::milliseconds timeout) {
     auto children = commands;
